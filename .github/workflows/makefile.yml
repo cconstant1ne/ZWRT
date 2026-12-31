@@ -1,0 +1,70 @@
+name: Build ZWRT SK-D841N
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: 释放云端磁盘空间（防止编译空间不足）
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: 安装 OpenWrt 编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gcc-multilib g++-multilib gettext genisoimage git gperf haveged help2man intltool \
+            libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
+            p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: 拉取 fxfall/ZWRT 官方 next 分支源码
+        run: |
+          git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
+
+      - name: 更新并安装 Feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 生成 SK-D841N 纯净桥接配置
+        working-directory: zwrt
+        run: |
+          cat > .config << 'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d841n=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          EOF
+          make defconfig
+
+      - name: 下载源码包
+        working-directory: zwrt
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: 开始编译固件
+        working-directory: zwrt
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: 打包上传固件产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-skyworth-sk-d841n
+          path: |
+            zwrt/bin/targets/zte/zx279133/*skyworth_sk-d841n*
+          retention-days: 30
