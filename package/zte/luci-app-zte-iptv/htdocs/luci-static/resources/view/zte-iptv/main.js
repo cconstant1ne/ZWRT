@@ -34,6 +34,22 @@ function parseJsonSafe(text, fallback) {
 	}
 }
 
+function parseOnlineCpus(text) {
+	var ranges = String(text || '').trim().split(',');
+	var cpus = [];
+	for (var i = 0; i < ranges.length; i++) {
+		var m = /^(\d+)(?:-(\d+))?$/.exec(ranges[i]);
+		if (!m)
+			return [];
+		var first = Number(m[1]), last = Number(m[2] || m[1]);
+		if (first > last || last >= 1024 || (cpus.length && first <= cpus[cpus.length - 1]))
+			return [];
+		for (var cpu = first; cpu <= last; cpu++)
+			cpus.push(cpu);
+	}
+	return cpus;
+}
+
 function execIptvCtl(subcmd) {
 	return fs.exec('/usr/sbin/zte-iptv-ctl', [ subcmd ]).then(function(res) {
 		var code = (res && typeof res.code === 'number') ? res.code : 0;
@@ -58,6 +74,13 @@ var callIptvStatus = rpc.declare({
 	object: 'luci.zte-iptv',
 	method: 'status',
 	expect: {}
+});
+
+var callUciGet = rpc.declare({
+	object: 'uci',
+	method: 'get',
+	params: [ 'config' ],
+	reject: true
 });
 
 var callUciCommit = rpc.declare({
@@ -445,6 +468,38 @@ function convertPlaylistBatch(rawText, opts) {
 	};
 }
 
+function hybridVlanError(rows) {
+	var owner = rows.find(function(s) {
+		return s.device === 'br-lan' && /^zmesh_(bv|pvbv|vapbv)_[A-Za-z0-9_]+$/.test(s['.name']);
+	});
+	return owner ? _('ZMesh 正在管理 br-lan 的 VLAN。请先停用 A+B 或解除对应的 ZMesh VLAN，并在网络设备页面核对 br-lan 的网桥 VLAN 过滤。') + ' (' + owner['.name'] + ')' : null;
+}
+
+// AC can publish a bridge plan while this page is open. Read without
+// unloading network, which would also discard unrelated local edits.
+function checkLiveHybridVlans() {
+	var unavailable = _('无法读取最新网络配置，未保存 A+B 混合口的变更。请检查权限和连接后重试。');
+	return callUciGet('network').then(function(reply) {
+		var sections = reply && reply.values;
+		if (!sections || typeof sections !== 'object' || Array.isArray(sections) || !Object.keys(sections).length)
+			throw new Error(unavailable);
+
+		var rows = [];
+		Object.keys(sections).forEach(function(id) {
+			var s = sections[id];
+			if (!s || typeof s['.type'] !== 'string')
+				throw new Error(unavailable);
+			if (s['.type'] === 'bridge-vlan')
+				rows.push({ '.name': s['.name'] || id, device: s.device });
+		});
+		var error = hybridVlanError(rows);
+		if (error)
+			throw new Error(error);
+	}, function() {
+		throw new Error(unavailable);
+	});
+}
+
 var CBILanPortMulti = form.Value.extend({
 	portMetaList: [],
 
@@ -590,6 +645,9 @@ var CBILanPortMulti = form.Value.extend({
 
 		var selected = L.toArray(value);
 		if (curMode === 'ipoe_bridge_hybrid') {
+			var error = hybridVlanError(uci.sections('network', 'bridge-vlan'));
+			if (error)
+				return error;
 			if (selected.length === 0)
 				return _('A+B 混合口模式至少需要选择一个物理 LAN 口（如 lan2）；所选端口保留在 br-lan，不会抽离');
 			return true;
@@ -675,6 +733,7 @@ return view.extend({
 	},
 
 	load: function() {
+		var self = this;
 		ensureStylesheet();
 		if (typeof window !== 'undefined' && window.location && window.location.hash) {
 			var h = window.location.hash.replace(/^#/, '');
@@ -686,8 +745,10 @@ return view.extend({
 			uci.load('zte_omcproxy').catch(function() { return null; }),
 			uci.load('zte_msd').catch(function() { return null; }),
 			this.fetchStatus(),
-			uci.load('network')
+			uci.load('network'),
+			fs.read('/sys/devices/system/cpu/online').catch(function() { return ''; })
 		]).then(function(res) {
+			self.onlineCpus = parseOnlineCpus(res[5]);
 			if (!uci.get('zte_iptv', 'main'))
 				uci.add('zte_iptv', 'iptv', 'main');
 			if (uci.sections('zte_omcproxy') && !uci.get('zte_omcproxy', 'main'))
@@ -1707,7 +1768,12 @@ return view.extend({
 
 		this.busyAction = true;
 		return mapObj.save(function() {
-			uci.set(pkgName, 'main', 'enabled', '1');
+			function enable() { uci.set(pkgName, 'main', 'enabled', '1'); }
+
+			// Map.save awaits this callback after parsing and before data.save.
+			if (pkgName === 'zte_iptv' && uci.get(pkgName, 'main', 'mode') === 'ipoe_bridge_hybrid')
+				return checkLiveHybridVlans().then(enable);
+			enable();
 		}, true).then(function() {
 			ui.showModal(modalTitle, [ E('p', { 'class': 'spinning' }, modalBody) ], 'cbi-modal');
 			/*
@@ -1918,7 +1984,7 @@ return view.extend({
 			{ mode: 'ipoe_bridge', bridge_router_ipoe: '1' }
 		];
 		var dhcpDeps = [];
-		[ 'none', 'ascii', 'hex', 'auth' ].forEach(function(at) {
+		[ 'none', 'ascii', 'hex', 'auth', 'script' ].forEach(function(at) {
 			ipoeDeps.forEach(function(d) {
 				dhcpDeps.push(Object.assign({ auth_type: at }, d));
 			});
@@ -2014,7 +2080,7 @@ return view.extend({
 		o.depends('mode', 'ipoe_bridge');
 
 		o = s.taboption('basic', form.Flag, 'bridge_igmp_snooping', _('二层桥接启用 IGMP Snooping'),
-			_('默认关闭（纯二层透传，且关闭网桥自带查询器），与原厂光猫桥接一致，可避免双 VLAN 组播或局端 OLT 查询器场景下直播黑屏。仅在 br-iptv 绑定多个 LAN 口且需按端口隔离组播流时开启；开启后仍会自动关闭自带 Querier 并将上游 VLAN 固定为组播路由口。'));
+			_('默认关闭（纯二层透传，且关闭网桥自带查询器），与标准光猫二层桥接行为一致，可避免双 VLAN 组播或局端 OLT 查询器场景下直播黑屏。仅在 br-iptv 绑定多个 LAN 口且需按端口隔离组播流时开启；开启后仍会自动关闭自带 Querier 并将上游 VLAN 固定为组播路由口。'));
 		o.default = '0';
 		o.rmempty = false;
 		o.depends('mode', 'ipoe_bridge');
@@ -2038,11 +2104,15 @@ return view.extend({
 		o.value('ascii', _('IPoE 明文 ASCII Option 60 (vendorid)'));
 		o.value('hex', _('IPoE 十六进制 Hex Option 60 (0x3c:...)'));
 		o.value('auth', _('IPoE 账号 + 密码自动封装 Option 60（支持明文 / MD5 / TLV 模板）'));
+		o.value('script', _('IPoE 外部脚本生成 Option 60'));
 		o.value('pppoe', _('PPPoE 账号密码拨号（独立专网会话 + 隔离路由表，不抢占主宽带）'));
 		o.value('static_unauth', _('免拨号静态专网 IP（适用于纯组播或固定静态专网）'));
 		o.default = 'none';
 		ipoeDeps.forEach(function(d) { o.depends(d); });
 
+		o = s.taboption('auth', form.DummyValue, '_script_hint', _('外部脚本'));
+		o.cfgvalue = function() { return _('/etc/zte-iptv/option60.sh（目录和脚本均为 root 所有，权限 700）。应用、启用后开机及手动重拨时执行，5 秒内输出 1–255 字节的纯十六进制文本，不含 0x3c:。自动重试和续租沿用原值。'); };
+		ipoeDeps.forEach(function(d) { o.depends(Object.assign({ auth_type: 'script' }, d)); });
 		o = s.taboption('auth', form.Value, 'pppoe_user', _('PPPoE 专网拨号账号'),
 			_('运营商下发的 IPTV 专网 PPPoE 用户名（持久化保存至 zte_iptv，重启及应用配置后不会丢失）。'));
 		o.placeholder = 'iptv12345678@iptv';
@@ -2396,13 +2466,19 @@ return view.extend({
 		o.default = '0';
 
 		o = s.taboption('hub', form.ListValue, 'bind_cpu', _('CPU 核心亲和性绑定'),
-			_('推荐“自动避开网卡 RX 中断核”，启动时自动读取网卡 RX IRQ 所在核并将转发进程绑定至空闲核，避免高码率 4K 组播下与网卡软中断同核争抢导致丢包。'));
+			_('自动模式在启动时优先避开网卡 RX 中断核，否则选择第二个在线核心。无法确认目标核心在线时由系统调度。'));
 		o.value('auto', _('自动避开网卡 RX 中断核（推荐）'));
 		o.value('0', _('不绑定（系统自动调度）'));
-		o.value('cpu0', _('绑定至 CPU0'));
-		o.value('1', _('绑定至 CPU1'));
-		o.value('2', _('绑定至 CPU2'));
-		o.value('3', _('绑定至 CPU3'));
+		var saved = uci.get('zte_msd', 'main', 'bind_cpu');
+		var pinned = saved !== '0' && /^(?:cpu)?(\d+)$/.exec(saved);
+		var cpus = this.onlineCpus || [];
+		cpus.forEach(function(cpu) {
+			// Keep an existing cpuN spelling when saving unrelated settings.
+			var key = pinned && Number(pinned[1]) === cpu ? saved : (cpu === 0 ? 'cpu0' : String(cpu));
+			o.value(key, _('绑定至 CPU%d').format(cpu));
+		});
+		if (pinned && cpus.indexOf(Number(pinned[1])) < 0)
+			o.value(saved, _('保留原设置（目标核心不可用，启动时重新检查）'));
 		o.default = 'auto';
 
 		o = s.taboption('fcc_rtsp', form.Flag, 'enable_fcc', _('启用运营商 FCC 快速切台引擎'),

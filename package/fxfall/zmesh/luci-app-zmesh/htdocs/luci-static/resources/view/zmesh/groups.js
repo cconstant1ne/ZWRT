@@ -126,17 +126,21 @@ return view.extend({
 								return;
 							}
 							ui.hideModal();
-							ui.addTimeLimitedNotification(null, E('p', {}, [ _('AP group policy saved and reconciled.') ]), 3000, 'notice');
+							var requested = res.daemon_reconciled === true;
+							var message = requested ? _('AP group policy saved. Sync requested.') :
+								_('AP group policy saved. Sync request unconfirmed.');
+							ui.addTimeLimitedNotification(null, E('p', {}, [ message ]),
+								requested ? 3000 : 5000, requested ? 'notice' : 'warning');
 							self.reloadView(container);
 						}).catch(function(err) {
 							cancelBtn.disabled = false;
 							saveBtn.disabled = false;
 							saveBtn.classList.remove('spinning');
-							errEl.textContent = (err && err.message) ? err.message : String(err);
+							errEl.textContent = api.safeErrorText(err, _('Operation failed. Please try again.'));
 							errEl.style.display = '';
 						});
 					}).catch(function(err) {
-						errEl.textContent = (err && err.message) ? err.message : _('Please check invalid fields.');
+						errEl.textContent = api.safeErrorText(err, _('Please check invalid fields.'));
 						errEl.style.display = '';
 					});
 				})
@@ -193,7 +197,7 @@ return view.extend({
 					cancelBtn.disabled = false;
 					applyBtn.disabled = false;
 					applyBtn.classList.remove('spinning');
-					errEl.textContent = (err && err.message) ? err.message : String(err);
+					errEl.textContent = api.safeErrorText(err, _('Operation failed. Please try again.'));
 					errEl.style.display = '';
 				});
 			}

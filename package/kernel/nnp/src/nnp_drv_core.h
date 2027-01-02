@@ -29,6 +29,7 @@
 #define NNP_PON_DEFAULT_OMCC_GEM_ID    0x03ffU     /* ITU-T G.987.3 OMCC Port-ID 1023 */
 #define NNP_PON_DEFAULT_OMCC_USCH_QID  7U          /* High-priority OMCI management QID */
 #define NNP_SDT0_W1_FLAG_NAT66_MODE    (1U << 0)   /* port_flags_qid16[0] = SDT0.word1[16] */
+#define NNP_SDT0_W1_FLAG_TUN_PREFIX_CFG_EN (1U << 1) /* port_flags_qid16[1] = SDT0.word1[17] */
 #define NNP_SDT0_W1_FLAG_SQM_DSCP_EN   (1U << 2)   /* port_flags_qid16[2] = SDT0.word1[18] */
 /* ABI 2.2 `SDT 0` `port_flags_qid16` (`word1 >> 16`) bits */
 #define NNP_SDT0_W1_FLAG_TUN_DPORT_EN   (1U << 3)  /* word1[19] */
@@ -204,6 +205,7 @@ struct nnp_driver {
 	uint8_t  fakeip_rss_shadow[64][16];
 	/* `SDT 16` 2,048-entry `TUN_DPORT` ERAM shadow (32 KiB in heap struct, 0B stack!) */
 	uint8_t  tun_dport_shadow[2048][16];
+	uint8_t  tun_prefix_cfg_shadow[NNP_SDT24_TUN_PREFIX_CFG_DEPTH][16];
 	/* `SDT 26` 128-profile SE PLCR shadow for live PLL / OC recalibration (0B stack!) */
 	struct nnp_plcr_meter_shadow plcr_shadow[NNP_PLCR_PROFILE_SLOTS];
 	/* Per-meter bound profile index + 1 (`0` = inactive, `1..128` = `pid + 1`) */
@@ -288,6 +290,15 @@ int nnp_drv_set_port_xlate_enable(struct nnp_driver *drv, uint8_t hw_port,
 				     bool xlate46_en, bool xlate64_en);
 int nnp_drv_set_port_l2_bridge_enable(struct nnp_driver *drv, uint8_t hw_port,
 				      bool enable);
+int nnp_drv_set_port_l2_config_ex(struct nnp_driver *drv, uint8_t hw_port,
+				  bool enable, bool comp_lan_0703,
+				  bool strict_untagged,
+				  uint16_t default_vid12, bool force);
+int nnp_drv_set_port_l2_config(struct nnp_driver *drv, uint8_t hw_port,
+			       bool enable, bool comp_lan_0703,
+			       uint16_t default_vid12, bool force);
+int nnp_drv_set_port_default_vid(struct nnp_driver *drv, uint8_t hw_port,
+				 uint16_t default_vid12);
 int nnp_drv_set_port_comp_lan_0703_enable(struct nnp_driver *drv,
 					  uint8_t hw_port, bool enable);
 int nnp_drv_set_port_tnl_rss_enable(struct nnp_driver *drv, uint8_t hw_port,
@@ -316,6 +327,14 @@ struct nnp_tnl_4in6_encap_spec {
 int nnp_drv_tnl_4in6_peer_set(struct nnp_driver *drv, uint8_t peer_id6,
 			      const uint32_t outer_src6_be[4],
 			      const uint32_t outer_dst6_be[4]);
+int nnp_drv_soe_tnl_set(struct nnp_driver *drv, uint16_t slot_idx9,
+			uint8_t tnl_type3, uint8_t backend_id4,
+			uint8_t rx_q4, uint8_t rss_mode4,
+			uint8_t flags4, uint16_t tunnel_id12,
+			uint32_t match_key_lo, uint32_t match_key_hi,
+			uint32_t aux_meta);
+int nnp_drv_soe_tnl_clear(struct nnp_driver *drv, uint16_t slot_idx9);
+int nnp_drv_soe_tnl_flush_all(struct nnp_driver *drv);
 int nnp_compile_sdt10_tnl_4in6_encap(
 	const struct nnp_tnl_4in6_encap_spec *spec,
 	uint8_t out_key_rw16[16], uint8_t out_val32[32]);
@@ -431,6 +450,22 @@ int nnp_drv_tun_dport_clear_all(struct nnp_driver *drv);
 int nnp_drv_tun_dport_apply_bitmap(struct nnp_driver *drv,
 				   const uint32_t *bm_4096,
 				   uint32_t *out_active_bits);
+uint32_t nnp_drv_tun_dport_count_bits(const struct nnp_driver *drv);
+int nnp_drv_tun_dport_set_enable(struct nnp_driver *drv, bool enable);
+struct nnp_tun_prefix_cfg {
+	bool     has_v4;
+	uint32_t v4_net_be;      /* host-order value of big-endian IPv4 net (e.g. 0xc6120000) */
+	uint8_t  v4_prefix_len;  /* 1..32 */
+	bool     has_v6;
+	uint32_t v6_net_be[4];   /* 4 x host-order values of big-endian IPv6 words */
+	uint8_t  v6_prefix_len;  /* 1..128 */
+	bool     v4_realip_dport;
+	bool     v6_realip_dport;
+};
+
+int nnp_drv_tun_fakeip_set_enable(struct nnp_driver *drv, bool enable);
+int nnp_drv_tun_set_prefix_cfg(struct nnp_driver *drv,
+			       const struct nnp_tun_prefix_cfg *cfg);
 int nnp_drv_sqm_wan_pipe_set(struct nnp_driver *drv,
 				uint64_t port_bitmap64, bool enable,
 				bool l4s_ecn_en, uint32_t cir_kbps,

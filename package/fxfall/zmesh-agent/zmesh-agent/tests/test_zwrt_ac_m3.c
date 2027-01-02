@@ -199,6 +199,228 @@ int main(void)
 	assert(strstr(fbuf, "ul_kbps=20000") != NULL);
 	assert(strstr(fbuf, "dl_kbps=50000") != NULL);
 
-	printf("[PASS] test_zwrt_ac_m3 (FG-AC-05 uplink anti-lockout + 802.1Q VAP + 2PC rollback + QoS)\n");
+	/* 5. #978 Port-ownership mutual exclusion: IPTV A+B hybrid, IPTV ports, and fttr0 */
+	snprintf(p, sizeof(p), "%s/etc/config/network", root);
+	write_text(p, "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n");
+	snprintf(p, sizeof(p), "%s/etc/config/zte_iptv", root);
+	write_text(p,
+		   "config iptv 'main'\n"
+		   "\toption enabled '1'\n"
+		   "\toption mode 'ipoe_bridge_hybrid'\n"
+		   "\toption lan_ports 'lan2 fttr0'\n");
+	memset(&pv, 0, sizeof(pv));
+	pv.tx_id = 105U;
+	pv.mgmt_vid = 1U;
+	pv.port_count = 1U;
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "lan3");
+	pv.ports[0].mode = 1U;
+	pv.ports[0].pvid = 30U;
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "ipoe_bridge_hybrid") != NULL);
+	/* Hybrid cleanup may still replace the PVID after enable or mode changes. */
+	{
+		static const char *const held[] = {
+			"config iptv 'main'\n option enabled '0'\n list _hybrid_links 'pon.99'\n",
+			"config iptv 'main'\n option mode 'ipoe_route'\n option _hybrid_brstate_saved '1'\n",
+			"config iptv 'main'\n option _hybrid_force_saved '1'\n",
+			"config\tiptv \"main\"\n option\tenabled 1\n option\tmode ipoe_bridge_hybrid\n"
+		};
+		size_t i;
+
+		for (i = 0; i < sizeof(held) / sizeof(held[0]); ++i) {
+			write_text(p, held[i]);
+			assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+			assert(strstr(log_buf, "ipoe_bridge_hybrid") != NULL);
+			assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+			assert(strstr(log_buf, "ipoe_bridge_hybrid") != NULL);
+		}
+		zmesh_zwrt_set_options(false, 2U, "br-other");
+		assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_OK);
+		assert(ops->rollback(pv.tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+		zmesh_zwrt_set_options(false, 2U, "br-lan");
+		/* A directory at the package path gives a read error, unlike an absent file. */
+		assert(unlink(p) == 0 && mkdir(p, 0755) == 0);
+		assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_IO);
+		assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_IO);
+		assert(rmdir(p) == 0);
+	}
+
+	/* WAN-only leaves a saved selection, not a claim on the restored ports. */
+	write_text(p, "config iptv 'main'\n option enabled '1'\n list lan_ports 'lan1'\n"
+		      " list lan_ports 'lan3'\n option mode 'ipoe_wan_only'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->rollback(pv.tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->rollback(vp.tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	/* A restore can stop between committing zte_iptv and network. The
+	 * physical ports still in br-iptv must remain reserved in WAN-only. */
+	snprintf(p, sizeof(p), "%s/etc/config/network", root);
+	write_text(p, "config device 'zte_iptv_br'\n option type 'bridge'\n"
+		      " list ports 'pon.99'\n list ports 'lan2:u*'\n list ports 'lan3'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned port lan3") != NULL);
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "lan2");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned port lan2") != NULL);
+	/* Match whole physical names and only the named device section. */
+	write_text(p, "config device 'zte_iptv_br'\n option ports 'lan20:u* lan10 lan2.99 pon.99'\n"
+		      "config device 'zte_iptv_br_old'\n list ports 'lan2'\n list ports 'lan1'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->rollback(pv.tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->rollback(vp.tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	/* The uplink is added implicitly to both kinds of VLAN plan. */
+	write_text(p, "config device 'zte_iptv_br'\n option ports 'pon.99 lan1:t'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	snprintf(p, sizeof(p), "%s/etc/config/zte_iptv", root);
+	assert(unlink(p) == 0);
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	snprintf(p, sizeof(p), "%s/etc/config/network", root);
+	write_text(p, "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n");
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "lan3");
+	snprintf(p, sizeof(p), "%s/etc/config/zte_iptv", root);
+	write_text(p, "config iptv 'main'\n option mode 'ipoe_wan_only'\n option enabled '1'\n"
+		      " option lan_ports 'lan2'\n list _pulled_ports 'lan1'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	write_text(p, "config iptv 'main'\n option enabled '0'\n list _pulled_ports 'lan3'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned port lan3") != NULL);
+	write_text(p, "config iptv 'main'\n option mode 'ipoe_wan_only'\n option enabled '1'\n"
+		      " list _hybrid_links 'pon.99'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "ipoe_bridge_hybrid") != NULL);
+
+	/* Auto-added uplinks are port owners too, even on an empty port plan. */
+	write_text(p, "config iptv 'main'\n option enabled '1'\n option mode 'ipoe_bridge'\n"
+		      " list lan_ports 'lan1:u*'\n");
+	pv.port_count = 0U;
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	pv.port_count = 1U;
+	write_text(p, "config iptv 'main'\n option enabled '1'\n option mode 'ipoe_bridge'\n"
+		      " list lan_ports 'lan3:t'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned port lan3") != NULL);
+	snprintf(p, sizeof(p), "%s/work/zwrt-tx-pending.105", root);
+	assert(access(p, F_OK) != 0);
+	snprintf(p, sizeof(p), "%s/work/zwrt-network.bak.105", root);
+	assert(access(p, F_OK) != 0);
+	snprintf(p, sizeof(p), "%s/work/zwrt-wireless.bak.103", root);
+	assert(access(p, F_OK) != 0);
+
+	snprintf(p, sizeof(p), "%s/etc/config/network", root);
+	read_text(p, fbuf, sizeof(fbuf));
+	assert(strstr(fbuf, "zmesh_pvbv_") == NULL);
+
+	/* 5b. Dedicated IPTV bridge mode blocks owned lan2 (list), allows non-IPTV lan3 */
+	snprintf(p, sizeof(p), "%s/etc/config/zte_iptv", root);
+	write_text(p,
+		   "config iptv 'main'\n"
+		   "\toption enabled '1'\n"
+		   "\toption mode 'ipoe_bridge'\n"
+		   "\tlist lan_ports 'lan2'\n");
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "lan2");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned port lan2") != NULL);
+
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "lan3");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->confirm_2pc(105U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+
+	/* 5c. Disabled zte_iptv does not block AC port VLAN */
+	snprintf(p, sizeof(p), "%s/etc/config/zte_iptv", root);
+	write_text(p,
+		   "config iptv 'main'\n"
+		   "\toption enabled '0'\n"
+		   "\toption mode 'ipoe_bridge_hybrid'\n"
+		   "\toption lan_ports 'lan2'\n");
+	pv.tx_id = 106U;
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "lan2");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->confirm_2pc(106U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	(void)unlink(p);
+
+	/* 5d. Optical fttr0 rejected when backhaul uplink is Ethernet (lan1) */
+	pv.tx_id = 107U;
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "fttr0");
+	pv.ports[0].mode = 0U;
+	pv.ports[0].pvid = 1U;
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "fttr0") != NULL);
+
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "pon");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "optical FTTR port pon") != NULL);
+
+	/* 5e. Sub-ONU PON uplink: synthetic fttr0 alias allowed on mgmt_vid, emits pon not fttr0 */
+	snprintf(p, sizeof(p), "%s/sys/class/net/br-lan/brif/pon", root);
+	(void)mkdir(p, 0755);
+	snprintf(p, sizeof(p), "%s/sys/class/net/br-lan/brif/pon/port_no", root);
+	write_text(p, "0x3\n");
+	snprintf(p, sizeof(p), "%s/sys/class/net/pon", root);
+	(void)mkdir(p, 0755);
+	snprintf(p, sizeof(p), "%s/sys/class/net/pon/carrier", root);
+	write_text(p, "1\n");
+	fdb.port_no = 3U;
+	snprintf(p, sizeof(p), "%s/sys/class/net/br-lan/brforward", root);
+	fp = fopen(p, "wb");
+	assert(fp != NULL);
+	assert(fwrite(&fdb, sizeof(fdb), 1U, fp) == 1U);
+	fclose(fp);
+	memset(&pv, 0, sizeof(pv));
+	pv.tx_id = 108U;
+	pv.mgmt_vid = 1U;
+	pv.port_count = 2U;
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "fttr0");
+	pv.ports[0].mode = 0U;
+	pv.ports[0].pvid = 1U;
+	snprintf(pv.ports[1].ifname, sizeof(pv.ports[1].ifname), "lan2");
+	pv.ports[1].mode = 1U;
+	pv.ports[1].pvid = 40U;
+	/* The optical backhaul is added as pon even when the AC omits fttr0. */
+	snprintf(p, sizeof(p), "%s/etc/config/zte_iptv", root);
+	write_text(p, "config iptv 'main'\n option enabled '1'\n option mode 'ipoe_bridge'\n"
+		      " list lan_ports 'fttr0'\n");
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "pon");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	assert(unlink(p) == 0);
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "fttr0");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	snprintf(p, sizeof(p), "%s/etc/config/network", root);
+	read_text(p, fbuf, sizeof(fbuf));
+	assert(strstr(fbuf, "list ports 'pon:u*'") != NULL);
+	assert(strstr(fbuf, "list ports 'pon:t'") != NULL);
+	assert(strstr(fbuf, "list ports 'lan2:u*'") != NULL);
+	assert(strstr(fbuf, "fttr0") == NULL);
+	assert(ops->confirm_2pc(108U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+
+	/* 5f. #978 VLAN VAP plan rejected under IPTV A+B hybrid, plain VAP plan still allowed */
+	snprintf(p, sizeof(p), "%s/etc/config/zte_iptv", root);
+	write_text(p,
+		   "config iptv 'main'\n"
+		   "\toption enabled '1'\n"
+		   "\toption mode 'ipoe_bridge_hybrid'\n"
+		   "\toption lan_ports 'lan2'\n");
+	vp.tx_id = 109U;
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "ipoe_bridge_hybrid") != NULL);
+	vp.vap_count = 1U;
+	vp.vaps[0].vlan_id = 0U;
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->confirm_2pc(109U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	(void)unlink(p);
+
+	printf("[PASS] test_zwrt_ac_m3 (FG-AC-05 uplink anti-lockout + #978 IPTV/FTTR guard + 802.1Q VAP + 2PC rollback + QoS)\n");
 	return 0;
 }
